@@ -1,0 +1,7 @@
+{
+  "name": "vyto-semver",
+  "version": "0.1.0",
+  "description": "Semantic Versioning 2.0.0 — parse, compare, sort and range-match.",
+  "license": "MIT",
+  "requires": { "vyto": ">=0.1" }
+}
