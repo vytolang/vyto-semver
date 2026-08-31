@@ -1,0 +1,172 @@
+// Semantic Versioning 2.0.0 — https://semver.org/spec/v2.0.0.html
+//
+// Parse, compare and order versions. No dependencies: the whole point of a
+// package like this is that depending on it costs nothing.
+//
+// Parsing is TOTAL — `parse` returns a Version whose `ok` is false rather than
+// panicking, because a version string is almost always data (a tag, a
+// manifest field, a user's input) rather than a literal. Callers that know
+// better can use `must` for the panicking form.
+
+import { digitsOnly, parseNum, compareIdent } from "vyto-semver/semver/ident";
+
+export class Version {
+    major: int;
+    minor: int;
+    patch: int;
+    prerelease: string;    // "" when absent; "alpha.1" for 1.0.0-alpha.1
+    build: string;         // "" when absent; ignored by every comparison
+    ok: bool;
+
+    fn init(major: int, minor: int, patch: int, prerelease: string,
+            build: string, ok: bool) {
+        this.major = major;
+        this.minor = minor;
+        this.patch = patch;
+        this.prerelease = prerelease;
+        this.build = build;
+        this.ok = ok;
+    }
+
+    // Round-trips: parse(v.str()) equals v for any valid version.
+    fn str(): string {
+        let s = str(this.major) + "." + str(this.minor) + "." + str(this.patch);
+        if (!this.prerelease.is_empty()) { s = s + "-" + this.prerelease; }
+        if (!this.build.is_empty()) { s = s + "+" + this.build; }
+        return s;
+    }
+
+    fn isPrerelease(): bool { return !this.prerelease.is_empty(); }
+}
+
+fn bad(): Version { return new Version(0, 0, 0, "", "", false); }
+
+// Parse "1.2.3", "1.2.3-alpha.1", "1.2.3+build.5", or both suffixes.
+// A leading "v" is accepted because git tags overwhelmingly carry one; the
+// spec does not allow it, so `str()` never emits it.
+export fn parse(text: string): Version {
+    let s = text;
+    if (s.starts_with("v") || s.starts_with("V")) { s = s.slice(1, s.len); }
+    if (s.is_empty()) { return bad(); }
+
+    // Split off build metadata first: it may itself contain '-', so looking
+    // for the prerelease '-' before removing '+' would mis-split
+    // "1.0.0+build-2".
+    let build = "";
+    let plus = s.index_of("+");
+    if (plus >= 0) {
+        build = s.slice(plus + 1, s.len);
+        s = s.slice(0, plus);
+        if (build.is_empty() || !validDotted(build, false)) { return bad(); }
+    }
+
+    let pre = "";
+    let dash = s.index_of("-");
+    if (dash >= 0) {
+        pre = s.slice(dash + 1, s.len);
+        s = s.slice(0, dash);
+        if (pre.is_empty() || !validDotted(pre, true)) { return bad(); }
+    }
+
+    let parts = s.split(".");
+    if (parts.len != 3) { return bad(); }
+    let nums = [0, 0, 0];
+    for (let i in 0..3) {
+        let p = parts[i];
+        // Leading zeros are illegal for the numeric core: "01.0.0" is not a
+        // version. This is the rule a hand-rolled parser always misses.
+        if (p.is_empty() || !digitsOnly(p)) { return bad(); }
+        if (p.len > 1 && p[0] == 48) { return bad(); }
+        let v = parseNum(p);
+        if (v < 0) { return bad(); }
+        nums[i] = v;
+    }
+    return new Version(nums[0], nums[1], nums[2], pre, build, true);
+}
+
+// The panicking form, for a literal you wrote yourself.
+export fn must(text: string): Version {
+    let v = parse(text);
+    if (!v.ok) { panic("vyto-semver: not a valid version: " + text); }
+    return v;
+}
+
+// Every dot-separated identifier must be non-empty and alphanumeric-or-hyphen.
+// A NUMERIC prerelease identifier may not carry a leading zero; a build
+// identifier may, since build metadata is never compared.
+fn validDotted(s: string, isPre: bool): bool {
+    let parts = s.split(".");
+    for (let i in 0..parts.len) {
+        let p = parts[i];
+        if (p.is_empty()) { return false; }
+        for (let j in 0..p.len) {
+            let c = p[j];
+            let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+                  || (c >= 65 && c <= 90) || c == 45;
+            if (!ok) { return false; }
+        }
+        if (isPre && digitsOnly(p) && p.len > 1 && p[0] == 48) { return false; }
+    }
+    return true;
+}
+
+// -1, 0 or 1. Build metadata is IGNORED, per spec §10 — two versions differing
+// only in build are equal for ordering, which is why `1.0.0+a` and `1.0.0+b`
+// must not both be installable as distinct pins.
+export fn compare(a: Version, b: Version): int {
+    if (a.major != b.major) { return cmpInt(a.major, b.major); }
+    if (a.minor != b.minor) { return cmpInt(a.minor, b.minor); }
+    if (a.patch != b.patch) { return cmpInt(a.patch, b.patch); }
+
+    // A prerelease sorts BEFORE its release: 1.0.0-alpha < 1.0.0. This is the
+    // rule that stops "latest" from picking a release candidate.
+    let ap = a.isPrerelease();
+    let bp = b.isPrerelease();
+    if (ap && !bp) { return -1; }
+    if (!ap && bp) { return 1; }
+    if (!ap && !bp) { return 0; }
+    return comparePre(a.prerelease, b.prerelease);
+}
+
+fn cmpInt(x: int, y: int): int {
+    if (x < y) { return -1; }
+    if (x > y) { return 1; }
+    return 0;
+}
+
+// Identifier by identifier: numeric ones compare numerically and always sort
+// below alphanumeric ones; a shorter run of equal identifiers sorts first.
+fn comparePre(a: string, b: string): int {
+    let xs = a.split(".");
+    let ys = b.split(".");
+    let n = xs.len;
+    if (ys.len < n) { n = ys.len; }
+    for (let i in 0..n) {
+        let c = compareIdent(xs[i], ys[i]);
+        if (c != 0) { return c; }
+    }
+    return cmpInt(xs.len, ys.len);
+}
+
+export fn equals(a: Version, b: Version): bool { return compare(a, b) == 0; }
+export fn lessThan(a: Version, b: Version): bool { return compare(a, b) < 0; }
+export fn greaterThan(a: Version, b: Version): bool { return compare(a, b) > 0; }
+
+// Sort in place, ascending. Comparator-based because Vyto's sort takes one.
+export fn sortVersions(vs: Version[]) {
+    vs.sort((x, y) => compare(x, y));
+}
+
+// The highest version in `vs`, skipping prereleases unless `allowPre`.
+// Returns an invalid Version when there is no candidate, so the caller checks
+// `.ok` exactly as it would after a parse.
+export fn maxVersion(vs: Version[], allowPre: bool): Version {
+    let best = bad();
+    for (let i in 0..vs.len) {
+        let v = vs[i];
+        if (!v.ok) { continue; }
+        if (v.isPrerelease() && !allowPre) { continue; }
+        if (!best.ok || compare(v, best) > 0) { best = v; }
+    }
+    return best;
+}

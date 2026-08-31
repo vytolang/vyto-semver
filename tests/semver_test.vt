@@ -1,0 +1,184 @@
+// Known-answer tests against the semver 2.0.0 spec.
+//
+// Every ordering case below is lifted from spec §11 rather than invented, so
+// agreement is evidence rather than a tautology — code that round-trips its own
+// output can still disagree with every other implementation.
+//
+//     vytoc run tests/semver_test.vt --modpath ..
+
+import { Version, parse, must, compare, equals, lessThan,
+         sortVersions, maxVersion } from "vyto-semver/semver";
+import { parseRange, satisfies, matches, maxSatisfying } from "vyto-semver/range";
+
+// Vyto has no mutable module globals, so the tally lives in an object.
+class Tally {
+    pass: int;
+    fail: int;
+    fn init() { this.pass = 0; this.fail = 0; }
+
+    fn ok(label: string, cond: bool) {
+        if (cond) { this.pass += 1; }
+        else { this.fail += 1; print("FAIL " + label); }
+    }
+
+    fn eq(label: string, got: string, want: string) {
+        if (got == want) { this.pass += 1; }
+        else {
+            this.fail += 1;
+            print("FAIL " + label + ": got [" + got + "] want [" + want + "]");
+        }
+    }
+
+    fn valid(s: string) { this.ok("parse " + s, parse(s).ok); }
+    fn invalid(s: string) { this.ok("reject " + s, !parse(s).ok); }
+
+    // a < b, and b > a, and neither is equal
+    fn before(a: string, b: string) {
+        let x = must(a);
+        let y = must(b);
+        this.ok(a + " < " + b, compare(x, y) < 0);
+        this.ok(b + " > " + a, compare(y, x) > 0);
+        this.ok(a + " != " + b, !equals(x, y));
+    }
+}
+
+fn main() {
+    let t = new Tally();
+
+    // ---- parsing ----
+    t.valid("0.0.0");
+    t.valid("1.2.3");
+    t.valid("10.20.30");
+    t.valid("1.2.3-alpha");
+    t.valid("1.2.3-alpha.1");
+    t.valid("1.2.3-0.3.7");
+    t.valid("1.2.3-x.7.z.92");
+    t.valid("1.2.3+build");
+    t.valid("1.2.3+build.1-2");        // '-' inside build metadata
+    t.valid("1.2.3-alpha+001");
+    t.valid("v1.2.3");                 // git tags carry a v
+
+    t.invalid("");
+    t.invalid("1");
+    t.invalid("1.2");
+    t.invalid("1.2.3.4");
+    t.invalid("01.2.3");               // leading zero in the core
+    t.invalid("1.02.3");
+    t.invalid("1.2.03");
+    t.invalid("1.2.3-01");             // leading zero in a NUMERIC prerelease id
+    t.invalid("1.2.3-");               // empty prerelease
+    t.invalid("1.2.3+");               // empty build
+    t.invalid("1.2.3-alpha..1");       // empty identifier
+    t.invalid("1.2.x");
+    t.invalid("a.b.c");
+    t.invalid("1.2.3-alpha_1");        // underscore is not allowed
+
+    // A leading zero IS allowed in a non-numeric prerelease id and in build.
+    t.valid("1.2.3-0alpha");
+    t.valid("1.2.3+01");
+
+    // ---- round trip ----
+    t.eq("round trip plain", parse("1.2.3").str(), "1.2.3");
+    t.eq("round trip pre", parse("1.2.3-alpha.1").str(), "1.2.3-alpha.1");
+    t.eq("round trip build", parse("1.2.3+b.5").str(), "1.2.3+b.5");
+    t.eq("round trip both", parse("1.2.3-a.1+b.5").str(), "1.2.3-a.1+b.5");
+    t.eq("v stripped", parse("v2.0.0").str(), "2.0.0");
+
+    // ---- ordering: spec §11.2 ----
+    t.before("1.0.0", "2.0.0");
+    t.before("2.0.0", "2.1.0");
+    t.before("2.1.0", "2.1.1");
+
+    // ---- ordering: spec §11.3, a prerelease sorts BEFORE its release ----
+    t.before("1.0.0-alpha", "1.0.0");
+
+    // ---- ordering: spec §11.4, the published chain ----
+    t.before("1.0.0-alpha", "1.0.0-alpha.1");
+    t.before("1.0.0-alpha.1", "1.0.0-alpha.beta");
+    t.before("1.0.0-alpha.beta", "1.0.0-beta");
+    t.before("1.0.0-beta", "1.0.0-beta.2");
+    t.before("1.0.0-beta.2", "1.0.0-beta.11");   // numeric, not lexical
+    t.before("1.0.0-beta.11", "1.0.0-rc.1");
+    t.before("1.0.0-rc.1", "1.0.0");
+
+    // numeric identifiers sort below alphanumeric ones
+    t.before("1.0.0-1", "1.0.0-alpha");
+
+    // ---- build metadata is ignored in comparison: spec §10 ----
+    t.ok("build ignored", equals(must("1.0.0+a"), must("1.0.0+b")));
+    t.ok("build ignored vs none", equals(must("1.0.0"), must("1.0.0+x")));
+
+    // ---- sorting ----
+    let vs = [must("1.0.0"), must("0.9.0"), must("1.0.0-rc.1"), must("2.0.0")];
+    sortVersions(vs);
+    t.eq("sorted", vs[0].str() + "," + vs[1].str() + "," + vs[2].str() + "," + vs[3].str(),
+       "0.9.0,1.0.0-rc.1,1.0.0,2.0.0");
+
+    t.eq("max stable", maxVersion(vs, false).str(), "2.0.0");
+    let pres = [must("1.0.0-a"), must("1.0.0-b")];
+    t.ok("max of prereleases only, allowPre=false", !maxVersion(pres, false).ok);
+    t.eq("max allowPre", maxVersion(pres, true).str(), "1.0.0-b");
+
+    // ---- ranges ----
+    t.ok("exact", matches("1.2.3", "1.2.3"));
+    t.ok("exact no", !matches("1.2.4", "1.2.3"));
+    t.ok("=", matches("1.2.3", "=1.2.3"));
+    t.ok(">", matches("1.2.4", ">1.2.3"));
+    t.ok("> boundary", !matches("1.2.3", ">1.2.3"));
+    t.ok(">=", matches("1.2.3", ">=1.2.3"));
+    t.ok("<", matches("1.2.2", "<1.2.3"));
+    t.ok("<=", matches("1.2.3", "<=1.2.3"));
+    t.ok("star", matches("9.9.9", "*"));
+
+    // caret: compatible-within-major
+    t.ok("^1.2.3 lo", matches("1.2.3", "^1.2.3"));
+    t.ok("^1.2.3 mid", matches("1.9.0", "^1.2.3"));
+    t.ok("^1.2.3 hi", !matches("2.0.0", "^1.2.3"));
+    t.ok("^1.2.3 below", !matches("1.2.2", "^1.2.3"));
+    // below 1.0.0 the minor is the breaking digit
+    t.ok("^0.2.3 in", matches("0.2.9", "^0.2.3"));
+    t.ok("^0.2.3 out", !matches("0.3.0", "^0.2.3"));
+    // and below 0.1.0 the patch is
+    t.ok("^0.0.3 in", matches("0.0.3", "^0.0.3"));
+    t.ok("^0.0.3 out", !matches("0.0.4", "^0.0.3"));
+
+    // tilde: patch-level within the minor
+    t.ok("~1.2.3 in", matches("1.2.9", "~1.2.3"));
+    t.ok("~1.2.3 out", !matches("1.3.0", "~1.2.3"));
+
+    // wildcards
+    t.ok("1.x in", matches("1.9.9", "1.x"));
+    t.ok("1.x out", !matches("2.0.0", "1.x"));
+    t.ok("1.2.x in", matches("1.2.9", "1.2.x"));
+    t.ok("1.2.x out", !matches("1.3.0", "1.2.x"));
+
+    // ANDed terms
+    t.ok("and in", matches("1.5.0", ">=1.0.0 <2.0.0"));
+    t.ok("and out", !matches("2.0.0", ">=1.0.0 <2.0.0"));
+
+    // A prerelease satisfies a range only when a comparator names the SAME
+    // major.minor.patch. Without this, every upward-open range silently
+    // accepts the next version's release candidates.
+    t.ok("pre excluded", !matches("2.0.0-beta", ">=1.0.0"));
+    t.ok("pre excluded caret", !matches("1.5.0-rc.1", "^1.2.3"));
+    t.ok("pre opt-in same core", matches("2.0.0-beta", ">=2.0.0-alpha"));
+    t.ok("pre opt-in exact", matches("1.0.0-rc.1", "1.0.0-rc.1"));
+    t.ok("pre opt-in wrong core", !matches("2.0.0-beta", ">=1.0.0-alpha"));
+    // a stable version is unaffected by the rule
+    t.ok("stable unaffected", matches("2.0.0", ">=1.0.0"));
+
+    // failing closed
+    t.ok("bad version", !matches("nope", "*"));
+    t.ok("bad range", !matches("1.0.0", ">>1"));
+    t.ok("empty range", !parseRange("").ok);
+
+    // maxSatisfying
+    let pool = [must("1.0.0"), must("1.5.0"), must("2.0.0"), must("1.9.9")];
+    t.eq("maxSatisfying ^1", maxSatisfying(pool, parseRange("^1.0.0")).str(), "1.9.9");
+    t.eq("maxSatisfying *", maxSatisfying(pool, parseRange("*")).str(), "2.0.0");
+    t.ok("maxSatisfying none", !maxSatisfying(pool, parseRange("^3.0.0")).ok);
+
+    print("");
+    if (t.fail == 0) { print("all " + str(t.pass) + " checks passed"); }
+    else { print(str(t.fail) + " FAILED, " + str(t.pass) + " passed"); }
+}

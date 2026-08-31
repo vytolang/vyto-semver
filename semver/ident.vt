@@ -1,0 +1,54 @@
+// Identifier helpers, split out of semver.vt.
+//
+// This module exists to be imported by its sibling: `semver.vt` reaches it as
+// "vyto-semver/semver/ident", which is a package-root-relative path. That is
+// also what keeps its module name scoped — it compiles to
+// vyto_semver_semver_ident, not the bare stem `ident`, so an app with its own
+// ident.vt is unaffected.
+
+// True when every byte is 0-9. An empty string is NOT digits-only: callers
+// treat "" as a malformed identifier, never as zero.
+export fn digitsOnly(s: string): bool {
+    if (s.is_empty()) { return false; }
+    for (let i in 0..s.len) {
+        if (s[i] < 48 || s[i] > 57) { return false; }
+    }
+    return true;
+}
+
+// Parse a run of digits. -1 on anything else or on overflow, so a caller can
+// reject rather than receive a wrapped number — `to_int` would abort the
+// process, which is wrong for text that arrived as data.
+export fn parseNum(s: string): int {
+    if (!digitsOnly(s)) { return -1; }
+    let n = 0;
+    for (let i in 0..s.len) {
+        let d = s[i] - 48;
+        if (n > 922337203685477580) { return -1; }   // would overflow on *10
+        n = n * 10 + d;
+        if (n < 0) { return -1; }
+    }
+    return n;
+}
+
+// Compare two prerelease identifiers, per spec §11.4:
+//   - both numeric  -> compare numerically
+//   - both alphanum -> compare as ASCII
+//   - mixed         -> numeric sorts LOWER
+export fn compareIdent(a: string, b: string): int {
+    let an = digitsOnly(a);
+    let bn = digitsOnly(b);
+    if (an && bn) {
+        let x = parseNum(a);
+        let y = parseNum(b);
+        if (x < y) { return -1; }
+        if (x > y) { return 1; }
+        return 0;
+    }
+    if (an && !bn) { return -1; }
+    if (!an && bn) { return 1; }
+    let c = byte_comp(a, 0, a.len, b, 0, b.len);
+    if (c < 0) { return -1; }
+    if (c > 0) { return 1; }
+    return 0;
+}
